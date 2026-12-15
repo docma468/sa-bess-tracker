@@ -42,6 +42,7 @@ jobs:
         run: python3 scripts/update.py
 
       - name: Save data branch (single rolling commit, no history growth)
+        id: save
         working-directory: data-out
         run: |
           git init -q -b data
@@ -50,6 +51,7 @@ jobs:
           git add -A
           git commit -q -m "Data update $(date -u +%Y-%m-%dT%H:%MZ)"
           git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Assemble site
         run: |
@@ -65,20 +67,24 @@ jobs:
       # deploy-pages@v4 always uses the main commit SHA as the build version. Only the
       # data branch changes between runs, so every deploy repeated the same version and
       # since 15 Dec 2026 Pages reports "success" but keeps serving the old files.
-      # Call the Pages API directly with a build version that is unique per run.
+      # Call the Pages API directly, using this run's data branch commit (a real commit
+      # that is new every run) as the build version.
       - name: Deploy to GitHub Pages
         id: deploy
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_ID: ${{ steps.upload.outputs.artifact_id }}
+          BUILD_VERSION: ${{ steps.save.outputs.sha }}
         run: |
           set -euo pipefail
           api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pages/deployments"
-          version=$(printf '%s-%s-%s' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | sha1sum | cut -c1-40)
+          version="$BUILD_VERSION"
           oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
           body=$(jq -n --arg a "$ARTIFACT_ID" --arg v "$version" --arg o "$oidc" \
             '{artifact_id: ($a|tonumber), pages_build_version: $v, oidc_token: $o}')
-          resp=$(curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api" -d "$body")
+          resp=$(curl -sS -w '\n%{http_code}' -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api" -d "$body")
+          code=$(tail -n1 <<<"$resp"); resp=$(sed '$d' <<<"$resp")
+          if [ "${code:0:1}" != 2 ]; then echo "::error::Pages deployment request failed ($code): $resp"; exit 1; fi
           echo "page_url=$(jq -r .page_url <<<"$resp")" >> "$GITHUB_OUTPUT"
           dep_id=$(jq -r .id <<<"$resp")
           echo "Deploying build version $version"
